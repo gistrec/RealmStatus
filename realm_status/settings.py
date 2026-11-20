@@ -2,11 +2,15 @@
 
 import os
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from stat import S_IMODE
+from tempfile import NamedTemporaryFile
 from typing import Any
 
+import tomlkit
 from dotenv import load_dotenv
+from tomlkit.exceptions import ParseError
 
 PROJECT_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_CHAT_ID = -1003410760885
@@ -44,6 +48,7 @@ class TelegramSettings:
     chat_username: str | None
     show_offline_players: bool = True
     center_server_headers: bool = False
+    config_path: Path | None = None
 
     @classmethod
     def load(cls, config: LocalConfig) -> "TelegramSettings":
@@ -109,7 +114,50 @@ class TelegramSettings:
             chat_username=chat_username.strip() or None,
             show_offline_players=show_offline_players,
             center_server_headers=center_server_headers,
+            config_path=None if config.using_template else config.path,
         )
+
+    def replace_message_id(self, message_id: int) -> "TelegramSettings":
+        path = self.config_path
+        if path is None:
+            raise ValueError("Для переотправки нужен локальный games.toml.")
+        original = path.read_bytes()
+        try:
+            document = tomlkit.parse(original.decode("utf-8"))
+        except ParseError as error:
+            raise ValueError("Не удалось прочитать TOML с настройками Telegram.") from error
+
+        current = self.load(LocalConfig(path, document.unwrap(), using_template=False))
+        if (current.chat_id, current.message_id) != (self.chat_id, self.message_id):
+            raise ValueError("Чат или ID сообщения изменились в конфиге. Перезапустите бота.")
+        if "telegram" not in document:
+            document.add("telegram", tomlkit.table())
+            telegram = document["telegram"]
+            telegram.update(
+                chat_id=current.chat_id,
+                chat_username=current.chat_username or "",
+                control_chat_ids=sorted(current.control_chat_ids),
+                allowed_user_ids=sorted(current.allowed_user_ids),
+                allow_all_users=current.allow_all_users,
+                update_interval_seconds=current.interval,
+                show_offline_players=current.show_offline_players,
+                center_server_headers=current.center_server_headers,
+            )
+        document["telegram"]["message_id"] = message_id
+        mode = S_IMODE(path.stat().st_mode)
+        with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            try:
+                stream.write(tomlkit.dumps(document).encode("utf-8"))
+                stream.flush()
+                os.fchmod(stream.fileno(), mode)
+                os.fsync(stream.fileno())
+                if path.read_bytes() != original:
+                    raise ValueError("Конфиг изменился во время записи. Повторите команду.")
+                temporary.replace(path)
+            finally:
+                temporary.unlink(missing_ok=True)
+        return replace(self, message_id=message_id)
 
     def allows_command(
         self, chat_id: int | None, user_id: int | None, *, is_private: bool = False

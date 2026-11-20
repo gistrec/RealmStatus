@@ -36,7 +36,9 @@ make start
 
 ## команды в Telegram
 
+- `/help` показывает доступные команды
 - `/status` сразу обновляет сообщение
+- `/status_repost` публикует и закрепляет новый статус, записывает его ID в локальный TOML и удаляет прежнее сообщение. боту нужны права закреплять сообщения и удалять прежний статус
 - `/minecraft_start` и `/minecraft_stop` управляют сервером Minecraft
 - `/terraria_start` и `/terraria_stop` управляют tModLoader
 - `/tunnel_start`, `/tunnel_stop` и `/tunnel_restart` управляют FRPC

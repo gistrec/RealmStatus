@@ -18,10 +18,17 @@ from .status import PLAYER_EMOJI, StatusBoard
 
 logger = logging.getLogger(__name__)
 COMMAND = re.compile(
-    rf"/(status|emoji_sync|tunnel_restart|{GAME_ID.pattern}_(?:start|stop))"
+    rf"/(help|status|status_repost|emoji_sync|tunnel_restart|{GAME_ID.pattern}_(?:start|stop))"
     r"(?:@([A-Za-z0-9_]+))?"
 )
 PLAYER_HEAD_TAG = re.compile(rf'<tg-emoji emoji-id="\d+">{PLAYER_EMOJI}</tg-emoji> ')
+CUSTOM_EMOJI_ERRORS = (
+    errors.DocumentInvalidError,
+    errors.EmojiInvalidError,
+    errors.EntityBoundsInvalidError,
+    errors.PremiumAccountRequiredError,
+)
+
 
 
 class TelegramBot:
@@ -106,13 +113,76 @@ class TelegramBot:
             except TimeoutError:
                 pass
 
-    async def _show_page(self, peer) -> None:
+    def _page_buttons(self, page: int):
         buttons = []
-        if self.page > 0:
-            buttons.append(Button.inline("‹ Назад", f"roster:{self.page - 1}"))
-        if self.page + 1 < len(self.pages):
-            buttons.append(Button.inline("Далее ›", f"roster:{self.page + 1}"))
-        await self._edit_status(peer, self.pages[self.page], buttons or None)
+        if page > 0:
+            buttons.append(Button.inline("‹ Назад", f"roster:{page - 1}"))
+        if page + 1 < len(self.pages):
+            buttons.append(Button.inline("Далее ›", f"roster:{page + 1}"))
+        return buttons or None
+
+    async def _show_page(self, peer) -> None:
+        await self._edit_status(peer, self.pages[self.page], self._page_buttons(self.page))
+
+    async def _send_status(self, peer):
+        message = self.pages[0]
+        buttons = self._page_buttons(0)
+        text, entities = html.parse(message)
+        try:
+            return await self.client.send_message(
+                peer, text, formatting_entities=entities, buttons=buttons, link_preview=False,
+            )
+        except CUSTOM_EMOJI_ERRORS:
+            if not any(isinstance(entity, MessageEntityCustomEmoji) for entity in entities):
+                raise
+        text, entities = html.parse(PLAYER_HEAD_TAG.sub("", message))
+        plain = [entity for entity in entities if not isinstance(entity, MessageEntityCustomEmoji)]
+        return await self.client.send_message(
+            peer, text, formatting_entities=plain, buttons=buttons, link_preview=False,
+        )
+
+    async def _repost_status(self) -> str | None:
+        previous_id = self.config.message_id
+        async with self.page_lock:
+            if previous_id != self.config.message_id:
+                return "Сообщение с онлайном уже заменено."
+            if self.config.config_path is None:
+                return "Для переотправки нужен локальный games.toml."
+            if not self.pages:
+                self.refresh.set()
+                return "Статус ещё собирается. Повторите команду после первого обновления."
+
+            new_message = None
+            try:
+                peer = await self._target()
+                previous = await self.client.get_messages(peer, ids=previous_id)
+                if previous and previous.chat_id != self.config.chat_id:
+                    raise ValueError("Прежнее сообщение принадлежит другому чату.")
+                new_message = await self._send_status(peer)
+                await self.client.pin_message(peer, new_message.id, notify=False)
+                self.config = self.config.replace_message_id(new_message.id)
+            except (OSError, ValueError, errors.RPCError) as error:
+                logger.warning("Не удалось заменить сообщение с онлайном: %s", type(error).__name__)
+                if new_message is not None:
+                    try:
+                        await self.client.delete_messages(peer, [new_message.id], revoke=True)
+                    except (OSError, errors.RPCError):
+                        logger.warning("Не удалось убрать новое сообщение №%s.", new_message.id)
+                        return f"ID статуса не изменился. Новое сообщение №{new_message.id} нужно удалить вручную."
+                return "Не удалось отправить, закрепить или сохранить новый статус. Проверьте журнал бота."
+
+            self.page = 0
+            self.refresh.set()
+            if previous:
+                try:
+                    await self.client.delete_messages(peer, [previous_id], revoke=True)
+                except (OSError, errors.RPCError) as error:
+                    logger.warning(
+                        "Не удалось удалить прежнее сообщение №%s: %s.",
+                        previous_id, type(error).__name__,
+                    )
+                    return f"Новый статус закреплён. Прежнее сообщение №{previous_id} нужно удалить вручную."
+            return None
 
     async def on_roster_page(self, event: events.CallbackQuery.Event) -> None:
         if event.chat_id != self.config.chat_id or event.message_id != self.config.message_id:
@@ -120,6 +190,8 @@ class TelegramBot:
         page = int(event.pattern_match.group(1))
         await event.answer()
         async with self.page_lock:
+            if event.message_id != self.config.message_id:
+                return
             if page >= len(self.pages) or page == self.page:
                 return
             previous_page = self.page
@@ -138,10 +210,7 @@ class TelegramBot:
             await self.client.edit_message(
                 peer, self.config.message_id, text, formatting_entities=entities, buttons=buttons,
             )
-        except (
-            errors.DocumentInvalidError, errors.EmojiInvalidError,
-            errors.EntityBoundsInvalidError, errors.PremiumAccountRequiredError,
-        ):
+        except CUSTOM_EMOJI_ERRORS:
             if not any(isinstance(entity, MessageEntityCustomEmoji) for entity in entities):
                 raise
             self.custom_emoji_rejected = True
@@ -153,6 +222,28 @@ class TelegramBot:
             await self.client.edit_message(
                 peer, self.config.message_id, text, formatting_entities=plain, buttons=buttons,
             )
+
+    def _help_text(self) -> str:
+        lines = [
+            "/help — показать команды",
+            "/status — обновить сообщение с онлайном",
+        ]
+        if self.config.config_path is not None:
+            lines.append("/status_repost — опубликовать и закрепить новый статус вместо старого")
+        if self.emoji_pack is not None:
+            lines.append("/emoji_sync — обновить набор эмодзи и получить ссылку")
+        for game in self.controls:
+            lines.extend((
+                f"/{game}_start — запустить сервер",
+                f"/{game}_stop — остановить сервер",
+            ))
+        if self.tunnel is not None:
+            lines.extend((
+                "/tunnel_start — запустить FRPC",
+                "/tunnel_stop — остановить FRPC",
+                "/tunnel_restart — перезапустить FRPC",
+            ))
+        return "\n".join(lines)
 
     async def on_message(self, event: events.NewMessage.Event) -> None:
         if event.chat_id == self.config.chat_id and self.target_peer is None:
@@ -173,9 +264,20 @@ class TelegramBot:
         command, username = match.groups()
         if username is not None and username.lower() != self.username:
             return
+        if command == "help":
+            await event.reply(self._help_text(), parse_mode=None)
+            return
         if command == "status":
             self.refresh.set()
             await event.reply("Запросил обновление сообщения с онлайном.", parse_mode=None)
+            return
+        if command == "status_repost":
+            result = await self._repost_status()
+            if result is not None or event.chat_id != self.config.chat_id:
+                await event.reply(
+                    result or "Новое сообщение с онлайном закреплено. Бот будет обновлять его.",
+                    parse_mode=None,
+                )
             return
         if command == "emoji_sync":
             result = "Публикация набора эмодзи отключена в конфигурации."
