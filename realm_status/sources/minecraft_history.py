@@ -115,3 +115,23 @@ class MinecraftHistory:
         return tuple(roster.values()), {
             key: timestamp for key, (timestamp, action, _) in events.items() if action == "joined"
         }
+
+
+class SSHMinecraftHistory:
+    def __init__(self, alias: str) -> None:
+        self.alias = alias
+
+    def read(self) -> tuple[tuple[PlayerHistory, ...], dict[str, float]]:
+        import subprocess
+
+        try:
+            result = subprocess.run(
+                ["/usr/bin/ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+                 "-o", "ConnectTimeout=3", "--", self.alias, "history"],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=9, check=True,
+            )
+            data = json.loads(result.stdout)
+            return tuple(PlayerHistory(**row) for row in data["players"]), data["starts"]
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
+            logger.debug("История Minecraft по SSH недоступна (%s).", type(error).__name__)
+            return (), {}

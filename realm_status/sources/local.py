@@ -12,7 +12,7 @@ from urllib.request import urlopen
 from mcstatus import JavaServer
 
 from ..history import Online, PlayerHistory
-from .minecraft_history import MinecraftHistory
+from .minecraft_history import MinecraftHistory, SSHMinecraftHistory
 
 logger = logging.getLogger(__name__)
 
@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 class MinecraftServer:
     def __init__(self, host: str, port: int, history: MinecraftHistory | None = None, *, metrics_ssh: str | None = None) -> None:
         self.server = JavaServer(host, port, timeout=4)
-        self.history = history
+        self.history = SSHMinecraftHistory(metrics_ssh) if metrics_ssh else history
         self.metrics_ssh = metrics_ssh
 
     async def read(self) -> Online:
