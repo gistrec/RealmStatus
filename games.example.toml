@@ -80,16 +80,6 @@ public_bedrock_port = 19132
 # Необязательная папка мира со статистикой. По умолчанию берётся level-name из server.properties.
 # world_directory = "../mc.stashkevich.com/world"
 
-# Этот блок включает команды управления для локального источника.
-# Относительные пути считаются от папки с этим TOML.
-[games.minecraft.sources.minecraft_java.control]
-# Папка серверного проекта с Makefile.
-directory = "../mc.stashkevich.com"
-# Make-цель для запуска сервера.
-start_target = "start"
-# Make-цель для остановки сервера.
-stop_target = "stop"
-
 [games.minecraft.sources.minecraft_realms]
 # Числовой ID мира Minecraft Realms, у которого бот запрашивает онлайн.
 world_id = 12829680

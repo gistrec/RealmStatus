@@ -42,7 +42,6 @@ make start
 - `/status` сразу обновляет сообщение
 - `/health` проверяет, отвечают ли серверы, и показывает игроков, CPU, RAM и аптайм локальных процессов. для Minecraft ещё показывает TPS и MSPT, если настроен локальный RCON
 - `/status_repost` публикует и закрепляет новый статус, записывает его ID в локальный TOML и удаляет прежнее сообщение. боту нужны права закреплять сообщения и удалять прежний статус
-- `/minecraft_start` и `/minecraft_stop` управляют сервером Minecraft
 - `/terraria_start` и `/terraria_stop` управляют tModLoader
 - `/tunnel_start`, `/tunnel_stop` и `/tunnel_restart` управляют FRPC
 - `/emoji_sync` обновляет набор эмодзи и возвращает ссылку на него

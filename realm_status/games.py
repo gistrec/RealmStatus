@@ -250,7 +250,7 @@ def _apply_legacy_environment(games: dict[str, Any]) -> None:
     terraria = games["terraria"]["sources"]["terraria_viewer"]
     overrides = (
         (java, "port", "MINECRAFT_PORT", int),
-        (java["control"], "directory", "MINECRAFT_PROJECT", str),
+        (java.get("control", {}), "directory", "MINECRAFT_PROJECT", str),
         (realms, "world_id", "MINECRAFT_REALM_ID", int),
         (terraria, "port", "TERRARIA_PORT", int),
         (terraria, "url", "TERRARIA_STATUS_URL", str),
