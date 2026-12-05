@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import time
+from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urljoin
 from urllib.request import urlopen
@@ -17,9 +18,10 @@ logger = logging.getLogger(__name__)
 
 
 class MinecraftServer:
-    def __init__(self, host: str, port: int, history: MinecraftHistory | None = None) -> None:
+    def __init__(self, host: str, port: int, history: MinecraftHistory | None = None, *, metrics_ssh: str | None = None) -> None:
         self.server = JavaServer(host, port, timeout=4)
         self.history = history
+        self.metrics_ssh = metrics_ssh
 
     async def read(self) -> Online:
         players, starts = await asyncio.to_thread(self.history.read) if self.history else ((), {})
@@ -44,13 +46,12 @@ class TerrariaServer:
         self.history_dir = history_dir
 
     def _read_telemetry(self) -> Online:
-        players, starts = self._history()
         try:
             with urlopen(self.url, timeout=4) as response:
                 payload = json.load(response)
             server = payload["server"]
         except (OSError, ValueError, TypeError, KeyError):
-            return Online(None, note="статус недоступен", players=players)
+            return Online(None, note="статус недоступен")
         checked_at = server["players_checked_at"]
         if not (
             payload["server_info"]["telemetry_connected"]
@@ -58,9 +59,9 @@ class TerrariaServer:
             and checked_at is not None
             and time.time() - checked_at < 30
         ):
-            return Online(None, note="ожидаю телеметрию", players=players)
+            return Online(None, note="ожидаю телеметрию")
         names = tuple(sorted(server["player_names"]))
-        return Online(server["players_online"], names, started_at=starts, players=players)
+        return Online(server["players_online"], names)
 
     def _history(self, *, stopped: bool = False) -> tuple[tuple[PlayerHistory, ...], dict[str, float]]:
         url = urljoin(self.url, "/api/section-data?section=players")
@@ -108,18 +109,22 @@ class TerrariaServer:
                 continue
         return tuple(players), starts
 
-    async def read(self) -> Online:
+    async def probe(self) -> tuple[bool, Online]:
         try:
             _, writer = await asyncio.wait_for(
                 asyncio.open_connection(self.host, self.port), timeout=4
             )
         except ConnectionRefusedError:
-            players, _ = await asyncio.to_thread(self._history, stopped=True)
-            return Online(0, note="сервер выключен", players=players)
+            return False, Online(0, note="сервер выключен")
         except (OSError, TimeoutError):
-            players, _ = await asyncio.to_thread(self._history)
-            return Online(None, note="статус недоступен", players=players)
+            return False, Online(None, note="статус недоступен")
 
         writer.close()
         await writer.wait_closed()
-        return await asyncio.to_thread(self._read_telemetry)
+        return True, await asyncio.to_thread(self._read_telemetry)
+
+    async def read(self) -> Online:
+        listening, status = await self.probe()
+        stopped = not listening and status.count == 0
+        players, starts = await asyncio.to_thread(self._history, stopped=stopped)
+        return replace(status, players=players, started_at=starts if not status.note else {})

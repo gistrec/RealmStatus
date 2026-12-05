@@ -62,6 +62,8 @@ source = "minecraft_java"
 [games.minecraft.sources.minecraft_java]
 # IP или домен Minecraft Java, который бот опрашивает.
 host = "127.0.0.1"
+# SSH-алиас для чтения метрик с VPS через ограниченный ключ.
+# metrics_ssh = "cubix-mc-metrics"
 # TCP-порт Minecraft Java.
 port = 25565
 # Публичный адрес и порт для игроков. Бот выводит их в сообщении.

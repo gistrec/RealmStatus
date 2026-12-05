@@ -10,6 +10,7 @@ from telethon.extensions import html
 from telethon.tl.types import MessageEntityCustomEmoji
 
 from .control import ServerControl, TunnelControl
+from .diagnostics import server_report
 from .emoji.pack import EmojiPack, EmojiPackError
 from .games import GAME_ID
 from .pagination import status_pages
@@ -18,7 +19,7 @@ from .status import PLAYER_EMOJI, StatusBoard
 
 logger = logging.getLogger(__name__)
 COMMAND = re.compile(
-    rf"/(help|status|status_repost|emoji_sync|tunnel_restart|{GAME_ID.pattern}_(?:start|stop))"
+    rf"/(help|status|status_repost|health|emoji_sync|tunnel_restart|{GAME_ID.pattern}_(?:start|stop))"
     r"(?:@([A-Za-z0-9_]+))?"
 )
 PLAYER_HEAD_TAG = re.compile(rf'<tg-emoji emoji-id="\d+">{PLAYER_EMOJI}</tg-emoji> ')
@@ -227,6 +228,7 @@ class TelegramBot:
         lines = [
             "/help — показать команды",
             "/status — обновить сообщение с онлайном",
+            "/health — проверить состояние серверов",
         ]
         if self.config.config_path is not None:
             lines.append("/status_repost — опубликовать и закрепить новый статус вместо старого")
@@ -270,6 +272,9 @@ class TelegramBot:
         if command == "status":
             self.refresh.set()
             await event.reply("Запросил обновление сообщения с онлайном.", parse_mode=None)
+            return
+        if command == "health":
+            await event.reply(await server_report(self.board.games), parse_mode=None)
             return
         if command == "status_repost":
             result = await self._repost_status()

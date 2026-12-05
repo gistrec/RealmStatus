@@ -80,7 +80,10 @@ class GameProfile:
                 root = self._local_path(directory, "history_directory")
                 world = self.options.get("world_directory")
                 history = MinecraftHistory(root, self._local_path(world, "world_directory") if world else None)
-            return MinecraftServer(host, self.port(), history)
+            return MinecraftServer(
+                host, self.port(), history,
+                metrics_ssh=self.value("metrics_ssh", str) if "metrics_ssh" in self.options else None,
+            )
         if self.source == "minecraft_realms":
             return MinecraftRealms(self.realm_id())
         if self.source == "terraria_viewer":
