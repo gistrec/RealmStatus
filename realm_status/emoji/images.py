@@ -1,14 +1,17 @@
 """Collect original icons and player heads, then render Telegram-ready PNGs."""
 
 import base64
+import hashlib
 import json
 import logging
 import re
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from uuid import UUID
 
 import requests
@@ -29,6 +32,7 @@ STATIC_ICONS = {
 SKIN_PATH = re.compile(r"/texture/([a-f0-9]{32,64})")
 AVATAR_PATH = re.compile(r"/player-avatars/([a-zA-Z0-9_-]+\.png)")
 MAX_TEXTURE_BYTES = 1_000_000
+JAVA_NAME = re.compile(r"[a-zA-Z0-9_]{1,16}")
 
 
 @dataclass(frozen=True)
@@ -43,14 +47,16 @@ class EmojiImages:
     def __init__(self, settings: EmojiSettings, work_dir: Path) -> None:
         self.settings = settings
         self.work_dir = work_dir
+        self.minecraft_ids: dict[str, str] = {}
+        self.minecraft_retry: dict[str, float] = {}
 
-    def prepare(self) -> list[EmojiImage]:
+    def prepare(self, minecraft_names: tuple[str, ...] = ()) -> list[EmojiImage]:
         images = []
         for filename, (key, alt, pixel_art) in STATIC_ICONS.items():
             path = self.settings.source_dir / filename
             with Image.open(path) as icon:
                 images.append(self._save(icon, key, alt, key, pixel_art=pixel_art))
-        images.extend(self._minecraft_heads())
+        images.extend(self._minecraft_heads(minecraft_names))
         images.extend(self._terraria_heads())
         return images
 
@@ -92,48 +98,144 @@ class EmojiImages:
         cache = self.work_dir / "skins" / f"{match[1]}.png"
         if cache.is_file():
             return cache.read_bytes()
+        raw = self._download_skin(f"https://textures.minecraft.net/texture/{match[1]}")
+        self._write_skin(cache, raw)
+        return raw
+
+    @staticmethod
+    def _download_skin(url: str) -> bytes:
         with requests.get(
-            f"https://textures.minecraft.net/texture/{match[1]}",
+            url,
             timeout=(4, 8),
             stream=True,
             allow_redirects=False,
         ) as response:
-            if response.status_code != 200:
-                raise OSError(f"Сервер текстур вернул HTTP {response.status_code}.")
+            response.raise_for_status()
             raw = response.raw.read(MAX_TEXTURE_BYTES + 1)
         if len(raw) > MAX_TEXTURE_BYTES:
             raise ValueError("Текстура Minecraft превышает ожидаемый размер.")
         with Image.open(BytesIO(raw)) as texture:
             texture.verify()
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        cache.write_bytes(raw)
         return raw
 
-    def _minecraft_heads(self) -> list[EmojiImage]:
-        images = []
+    @staticmethod
+    def _write_skin(cache: Path, raw: bytes) -> None:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=cache.parent, delete=False) as temporary:
+            temporary.write(raw)
+        Path(temporary.name).replace(cache)
+
+    @staticmethod
+    def _head(raw: bytes) -> Image.Image:
+        with Image.open(BytesIO(raw)) as texture:
+            if texture.width < 64 or texture.width % 64:
+                raise ValueError("Неподдерживаемый размер текстуры Minecraft.")
+            scale = texture.width // 64
+            if texture.height not in (32 * scale, 64 * scale):
+                raise ValueError("Неподдерживаемый размер текстуры Minecraft.")
+            skin = texture.convert("RGBA")
+            head = skin.crop(tuple(point * scale for point in (8, 8, 16, 16)))
+            hat = skin.crop(tuple(point * scale for point in (40, 8, 48, 16)))
+            # Legacy 64×32 skins can store an unused opaque hat region.
+            if texture.height == 64 * scale or hat.getchannel("A").getextrema()[0] < 255:
+                head.alpha_composite(hat)
+            return head
+
+    def _minecraft_heads(self, known_names: tuple[str, ...]) -> list[EmojiImage]:
+        images = {}
+        local_ids = {}
         for file in sorted(self.settings.minecraft_skins.glob("*.playerskin")):
             try:
                 player = json.loads(file.read_bytes())
                 player_id = UUID(player["uniqueId"]).hex
                 name = str(player.get("lastKnownName") or player_id)
-                with Image.open(BytesIO(self._texture(player["value"]))) as texture:
-                    if texture.width < 64 or texture.width % 64:
-                        raise ValueError("Неподдерживаемый размер текстуры Minecraft.")
-                    scale = texture.width // 64
-                    if texture.height not in (32 * scale, 64 * scale):
-                        raise ValueError("Неподдерживаемый размер текстуры Minecraft.")
-                    skin = texture.convert("RGBA")
-                    head = skin.crop(tuple(point * scale for point in (8, 8, 16, 16)))
-                    hat = skin.crop(tuple(point * scale for point in (40, 8, 48, 16)))
-                    # Legacy 64×32 skins can store an unused opaque hat region.
-                    if texture.height == 64 * scale or hat.getchannel("A").getextrema()[0] < 255:
-                        head.alpha_composite(hat)
-                images.append(self._save(
-                    head, f"minecraft-{player_id}", PLAYER_EMOJI, name, game="minecraft"
-                ))
+                key = self._head_key(name, player_id)
+                local_ids[name.casefold()] = key
+                head = self._head(self._texture(player["value"]))
+                images[name.casefold()] = self._save(head, key, PLAYER_EMOJI, name, game="minecraft")
             except (OSError, ValueError, KeyError, TypeError, requests.RequestException) as error:
                 logger.warning("Пропущен скин Minecraft %s (%s).", file.stem, type(error).__name__)
-        return images
+        known = {name.casefold(): name for name in known_names}
+        missing = [(key, name) for key, name in known.items() if key not in images]
+        if missing:
+            with ThreadPoolExecutor(max_workers=4) as workers:
+                jobs = [workers.submit(self._fallback_head, name, local_ids.get(key)) for key, name in missing]
+                for (key, _), job in zip(missing, jobs):
+                    image = job.result()
+                    if image is not None:
+                        images[key] = image
+        return list(images.values())
+
+    def _head_key(self, name: str, player_id: str | None = None) -> str:
+        digest = hashlib.sha256(name.casefold().encode()).hexdigest()[:24]
+        fallback = f"minecraft-remote-{digest}"
+        if player_id is None or (self.work_dir / "png" / f"{fallback}.png").is_file():
+            return fallback
+        return f"minecraft-{player_id}"
+
+    def _fallback_head(self, name: str, key: str | None) -> EmojiImage | None:
+        key = key or self._head_key(name)
+        cache = self.work_dir / "skins" / f"{key}.png"
+        nickname = name.casefold()
+        now = time.monotonic()
+        if self.minecraft_retry.get(nickname, 0) <= now:
+            try:
+                raw = self._remote_skin(name)
+                if raw is not None:
+                    head = self._head(raw)
+                    image = self._save(head, key, PLAYER_EMOJI, name, game="minecraft")
+                    if not cache.is_file() or cache.read_bytes() != raw:
+                        self._write_skin(cache, raw)
+                    return image
+                self.minecraft_retry[nickname] = now + 600
+            except (OSError, ValueError, KeyError, TypeError, requests.RequestException) as error:
+                self.minecraft_retry[nickname] = now + 60
+                logger.debug("Внешний скин Minecraft %s недоступен (%s).", name, type(error).__name__)
+        path = self.work_dir / "png" / f"{key}.png"
+        if path.is_file():
+            return EmojiImage(path, PLAYER_EMOJI, name, "minecraft")
+        if cache.is_file():
+            try:
+                return self._save(self._head(cache.read_bytes()), key, PLAYER_EMOJI, name, game="minecraft")
+            except (OSError, ValueError):
+                pass
+        return None
+
+    @staticmethod
+    def _profile(url: str) -> dict:
+        with requests.get(url, timeout=(3, 5), allow_redirects=False) as response:
+            if response.status_code in (204, 404):
+                return {}
+            response.raise_for_status()
+            return response.json()
+
+    def _remote_skin(self, name: str) -> bytes | None:
+        bedrock = name.startswith(self.settings.minecraft_bedrock_prefix)
+        key = name.casefold()
+        player_id = self.minecraft_ids.get(key)
+        if bedrock:
+            gamertag = name.removeprefix(self.settings.minecraft_bedrock_prefix)
+            if not gamertag or len(gamertag) > 16:
+                return None
+            if player_id is None:
+                tags = tuple(dict.fromkeys((gamertag, gamertag.replace("_", " "))))
+                for tag in tags:
+                    xuid = self._profile(f"https://api.geysermc.org/v2/xbox/xuid/{quote(tag, safe='')}").get("xuid")
+                    if xuid is not None and str(xuid).isascii() and str(xuid).isdigit():
+                        player_id = self.minecraft_ids[key] = str(xuid)
+                        break
+            if player_id is None:
+                return None
+            value = self._profile(f"https://api.geysermc.org/v2/skin/{player_id}").get("value")
+            return self._texture(value) if value else None
+        if not JAVA_NAME.fullmatch(name):
+            return None
+        if player_id is None:
+            profile = self._profile(f"https://api.minecraftservices.com/minecraft/profile/lookup/name/{name}")
+            if not profile.get("id"):
+                return None
+            player_id = self.minecraft_ids[key] = UUID(profile["id"]).hex
+        return self._download_skin(f"https://minotar.net/skin/{player_id}")
 
     def _terraria_heads(self) -> list[EmojiImage]:
         history = self.settings.terraria_data / "player-history.json"

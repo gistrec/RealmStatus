@@ -111,6 +111,14 @@ class GameProfile:
             raise ValueError(f"{self.name}.{key}: укажите путь к папке.")
         return (self.config_dir / Path(value).expanduser()).resolve()
 
+    def ignored_history_names(self) -> frozenset[str]:
+        names = self.options.get("ignored_history_names", [])
+        if not isinstance(names, list) or any(
+            not isinstance(name, str) or not name.strip() for name in names
+        ):
+            raise ValueError(f"{self.name}.ignored_history_names: ожидается список ников.")
+        return frozenset(name.strip().casefold() for name in names)
+
     def history_key(self) -> str:
         parts = tuple(self.options.get(key) for key in ("host", "port", "url", "world_id", "world_directory"))
         if self.source == "stardew_api":
@@ -183,6 +191,7 @@ class GameCatalog:
             games.append(Game(
                 profile.title, profile.icon, profile.make_source(),
                 SOURCE_EMOJI_KEYS[profile.source], profile.history_key(), profile.public_address(),
+                ignored_history_names=profile.ignored_history_names(),
             ))
             control = profile.make_control()
             if control is not None:

@@ -46,6 +46,8 @@ refresh_seconds = 60
 source_directory = "assets/emoji/source"
 # Кэш скинов Minecraft из плагина SkinsRestorer.
 minecraft_skins = "../mc.stashkevich.com/plugins/SkinsRestorer/skins"
+# Префикс Bedrock-игроков из username-prefix в конфигурации Floodgate.
+minecraft_bedrock_prefix = "."
 # Папка tMapOnline с историей игроков и сохранёнными портретами.
 terraria_data = "~/Library/Application Support/tMapOnline"
 
@@ -60,6 +62,8 @@ icon = "🎮"
 source = "minecraft_java"
 
 [games.minecraft.sources.minecraft_java]
+# Ники, которые бот исключает из истории. Текущий онлайн по-прежнему виден.
+ignored_history_names = []
 # IP или домен Minecraft Java, который бот опрашивает.
 host = "127.0.0.1"
 # SSH-алиас для чтения метрик с VPS через ограниченный ключ.

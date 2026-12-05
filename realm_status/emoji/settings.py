@@ -19,6 +19,7 @@ class EmojiSettings:
     source_dir: Path
     minecraft_skins: Path
     terraria_data: Path
+    minecraft_bedrock_prefix: str = "."
 
     @classmethod
     def load(cls, config: LocalConfig) -> "EmojiSettings":
@@ -55,4 +56,5 @@ class EmojiSettings:
             path("source_directory", "assets/emoji/source"),
             path("minecraft_skins", "../mc.stashkevich.com/plugins/SkinsRestorer/skins"),
             path("terraria_data", "~/Library/Application Support/tMapOnline"),
+            option("minecraft_bedrock_prefix", "."),
         )

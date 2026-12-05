@@ -3,9 +3,10 @@
 import asyncio
 import logging
 import re
+import time
 from collections.abc import Callable
 
-from telethon import Button, TelegramClient, errors, events, utils
+from telethon import Button, TelegramClient, errors, events, functions, types, utils
 from telethon.extensions import html
 from telethon.tl.types import MessageEntityCustomEmoji
 
@@ -22,6 +23,7 @@ COMMAND = re.compile(
     rf"/(help|status|status_repost|health|emoji_sync|tunnel_restart|{GAME_ID.pattern}_(?:start|stop))"
     r"(?:@([A-Za-z0-9_]+))?"
 )
+START = re.compile(r"/start(?:@([A-Za-z0-9_]+))?(?: [A-Za-z0-9_-]+)?", re.IGNORECASE)
 PLAYER_HEAD_TAG = re.compile(rf'<tg-emoji emoji-id="\d+">{PLAYER_EMOJI}</tg-emoji> ')
 CUSTOM_EMOJI_ERRORS = (
     errors.DocumentInvalidError,
@@ -67,27 +69,37 @@ class TelegramBot:
         return self.target_peer
 
     async def _publish(self) -> None:
+        status = None
+        next_status_at = 0.0
+        pending = False
+        pack = self.emoji_pack
         while True:
+            requested = self.refresh.is_set()
             self.refresh.clear()
-            delay = self.config.interval
             try:
-                pack = self.emoji_pack
+                if requested or status is None or time.monotonic() >= next_status_at:
+                    status = await self.board.collect()
+                    next_status_at = time.monotonic() + self.config.interval
+                    pending = True
+                if pack:
+                    await pack.sync(self.username, automatic=True)
                 snapshot = (pack.icons, pack.heads) if pack else None
-                if snapshot != self.emoji_snapshot:
+                emoji_changed = snapshot != self.emoji_snapshot
+                if emoji_changed:
                     self.custom_emoji_rejected = False
                     self.emoji_snapshot = snapshot
-                if self.custom_emoji_rejected:
-                    pack = None
-                message = await self.board.render(
-                    pack.icons if pack else None, pack.heads if pack else None
-                )
-                pages = status_pages(message)
-                async with self.page_lock:
-                    self.pages = pages
-                    self.page = min(self.page, len(pages) - 1)
-                    await self._show_page(await self._target())
+                if pending or emoji_changed:
+                    icons, heads = snapshot if snapshot and not self.custom_emoji_rejected else (None, None)
+                    pages = status_pages(self.board.format(status, icons, heads))
+                    async with self.page_lock:
+                        self.pages = pages
+                        self.page = min(self.page, len(pages) - 1)
+                        await self._show_page(await self._target())
+                    pending = False
             except errors.MessageNotModifiedError:
-                pass
+                pending = False
+            except EmojiPackError as error:
+                logger.warning("Статус ждёт синхронизации эмодзи: %s", error)
             except errors.FloodWaitError as error:
                 await asyncio.sleep(error.seconds + 1)
             except (
@@ -109,6 +121,12 @@ class TelegramBot:
             except (OSError, errors.RPCError) as error:
                 logger.warning("Telegram update failed (%s)", type(error).__name__)
 
+            now = time.monotonic()
+            delay = max(0, next_status_at - now) if status is not None else self.config.interval
+            if pack:
+                next_emoji_at = max(pack.next_sync_at, pack.retry_at)
+                if next_emoji_at > now:
+                    delay = min(delay, next_emoji_at - now)
             try:
                 await asyncio.wait_for(self.refresh.wait(), timeout=delay)
             except TimeoutError:
@@ -207,45 +225,72 @@ class TelegramBot:
 
     async def _edit_status(self, peer, message: str, buttons) -> None:
         text, entities = html.parse(message)
+        custom = [entity for entity in entities if isinstance(entity, MessageEntityCustomEmoji)]
         try:
-            await self.client.edit_message(
+            edited = await self.client.edit_message(
                 peer, self.config.message_id, text, formatting_entities=entities, buttons=buttons,
             )
         except CUSTOM_EMOJI_ERRORS:
-            if not any(isinstance(entity, MessageEntityCustomEmoji) for entity in entities):
+            if not custom:
                 raise
-            self.custom_emoji_rejected = True
-            logger.warning("Telegram отклонил эмодзи набора в сообщении с онлайном.")
-            text, plain = html.parse(PLAYER_HEAD_TAG.sub("", message))
-            plain = [
-                entity for entity in plain if not isinstance(entity, MessageEntityCustomEmoji)
+        else:
+            if not custom or not isinstance(edited, types.Message):
+                return
+            returned = [
+                entity for entity in edited.entities or () if isinstance(entity, MessageEntityCustomEmoji)
             ]
-            await self.client.edit_message(
-                peer, self.config.message_id, text, formatting_entities=plain, buttons=buttons,
-            )
+            if returned == custom:
+                return
+        self.custom_emoji_rejected = True
+        logger.warning("Telegram не сохранил пользовательские эмодзи в сообщении с онлайном.")
+        text, plain = html.parse(PLAYER_HEAD_TAG.sub("", message))
+        plain = [entity for entity in plain if not isinstance(entity, MessageEntityCustomEmoji)]
+        await self.client.edit_message(
+            peer, self.config.message_id, text, formatting_entities=plain, buttons=buttons,
+        )
 
-    def _help_text(self) -> str:
-        lines = [
-            "/help — показать команды",
-            "/status — обновить сообщение с онлайном",
-            "/health — проверить состояние серверов",
+    def _commands(self) -> list[types.BotCommand]:
+        commands = [
+            types.BotCommand("help", "Показать команды"),
+            types.BotCommand("status", "Обновить сообщение с онлайном"),
+            types.BotCommand("health", "Проверить серверы, TPS, CPU и память"),
         ]
         if self.config.config_path is not None:
-            lines.append("/status_repost — опубликовать и закрепить новый статус вместо старого")
+            commands.append(types.BotCommand("status_repost", "Опубликовать и закрепить новый статус"))
         if self.emoji_pack is not None:
-            lines.append("/emoji_sync — обновить набор эмодзи и получить ссылку")
+            commands.append(types.BotCommand("emoji_sync", "Обновить набор эмодзи и получить ссылку"))
         for game in self.controls:
-            lines.extend((
-                f"/{game}_start — запустить сервер",
-                f"/{game}_stop — остановить сервер",
+            commands.extend((
+                types.BotCommand(f"{game}_start", f"Запустить сервер {game}"),
+                types.BotCommand(f"{game}_stop", f"Остановить сервер {game}"),
             ))
         if self.tunnel is not None:
-            lines.extend((
-                "/tunnel_start — запустить FRPC",
-                "/tunnel_stop — остановить FRPC",
-                "/tunnel_restart — перезапустить FRPC",
+            commands.extend((
+                types.BotCommand("tunnel_start", "Запустить FRPC"),
+                types.BotCommand("tunnel_stop", "Остановить FRPC"),
+                types.BotCommand("tunnel_restart", "Перезапустить FRPC"),
             ))
-        return "\n".join(lines)
+        return commands
+
+    def _help_text(self) -> str:
+        return "\n".join(f"/{item.command} — {item.description}" for item in self._commands())
+
+    async def _sync_command_menu(self) -> None:
+        commands = self._commands()[:100]
+        peers = self.config.control_chat_ids | self.config.allowed_user_ids
+        for peer_id in sorted(peers):
+            try:
+                if peer_id == self.config.chat_id:
+                    peer = await self._target()
+                else:
+                    peer = await self.client.get_input_entity(peer_id)
+                if utils.get_peer_id(peer) != peer_id:
+                    raise ValueError("Command menu resolved to a different peer")
+                await self.client(functions.bots.SetBotCommandsRequest(
+                    scope=types.BotCommandScopePeer(peer), lang_code="", commands=commands,
+                ))
+            except (OSError, ValueError, errors.RPCError) as error:
+                logger.warning("Не удалось обновить меню команд для чата %s (%s).", peer_id, type(error).__name__)
 
     async def on_message(self, event: events.NewMessage.Event) -> None:
         if event.chat_id == self.config.chat_id and self.target_peer is None:
@@ -254,13 +299,18 @@ class TelegramBot:
                 self.target_peer = peer
                 self.refresh.set()
 
-        if (
-            not self.config.allows_command(event.chat_id, event.sender_id, is_private=event.is_private)
-            or event.fwd_from is not None
-            or event.via_bot_id is not None
-        ):
+        if event.fwd_from is not None or event.via_bot_id is not None:
             return
-        match = COMMAND.fullmatch(event.raw_text.strip())
+        command_text = event.raw_text.strip()
+        if self.emoji_pack and event.is_private and event.sender_id == self.emoji_pack.settings.owner_id:
+            start = START.fullmatch(command_text)
+            if start and (start[1] is None or start[1].lower() == self.username):
+                self.emoji_pack.sync_requested.set()
+                self.refresh.set()
+                return
+        if not self.config.allows_command(event.chat_id, event.sender_id, is_private=event.is_private):
+            return
+        match = COMMAND.fullmatch(command_text)
         if match is None:
             return
         command, username = match.groups()
@@ -321,11 +371,10 @@ class TelegramBot:
         self.client.add_event_handler(
             self.on_roster_page, events.CallbackQuery(pattern=rb"^roster:(\d+)$")
         )
-        background = [asyncio.create_task(self._publish())]
-        if self.emoji_pack is not None:
-            background.append(asyncio.create_task(
-                self.emoji_pack.run_periodically(self.username, self.refresh)
-            ))
+        background = [
+            asyncio.create_task(self._publish()),
+            asyncio.create_task(self._sync_command_menu()),
+        ]
         try:
             if on_ready is not None:
                 on_ready()

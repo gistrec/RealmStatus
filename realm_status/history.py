@@ -51,10 +51,13 @@ class PlayerRoster:
                 logger.warning("История RealmStatus не прочитана (%s).", type(error).__name__)
 
     def update(
-        self, game: str, status: Online, now: float, poll_interval: int
+        self, game: str, status: Online, now: float, poll_interval: int,
+        *, ignored_history_names: frozenset[str] = frozenset(),
     ) -> list[tuple[PlayerRecord, bool]]:
         players = self.records.setdefault(game, {})
         observed = {name.casefold(): name for name in status.names if name.strip()}
+        for key in ignored_history_names - observed.keys():
+            players.pop(key, None)
         full = status.count is not None and len(observed) >= status.count
         previous_poll = self.previous_poll.get(game)
         continuous = previous_poll is not None and 0 <= now - previous_poll <= poll_interval * 2 + 5
@@ -76,9 +79,9 @@ class PlayerRoster:
             self.previous_poll.pop(game, None)
 
         for row in status.players:
-            if not row.name.strip():
-                continue
             key = row.name.casefold()
+            if not key.strip() or key in ignored_history_names:
+                continue
             player = players.setdefault(key, PlayerRecord(row.name))
             if key not in observed:
                 player.name = row.name
@@ -95,10 +98,13 @@ class PlayerRoster:
                         player.last_seen = now
                     player.started_at = None
 
-        return sorted(
-            ((player, key in observed) for key, player in players.items()),
-            key=lambda entry: (not entry[1], -entry[0].seconds, entry[0].name.casefold()),
-        )
+        online = [player for key, player in players.items() if key in observed]
+        offline = [player for key, player in players.items() if key not in observed]
+        online.sort(key=lambda player: (-player.seconds, player.name.casefold()))
+        offline.sort(key=lambda player: (
+            player.last_seen is None, -(player.last_seen or 0), -player.seconds, player.name.casefold()
+        ))
+        return [(player, True) for player in online] + [(player, False) for player in offline]
 
     def save(self) -> None:
         if not self.writable or self.path is None:

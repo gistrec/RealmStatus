@@ -46,7 +46,8 @@ async def run(preview: bool, on_ready: Callable[[], None] | None = None) -> None
     emoji_pack = None
     if emoji_settings.enabled:
         emoji_pack = EmojiPack(
-            emoji_settings, PROJECT_DIR / "assets/emoji/generated", token, client
+            emoji_settings, PROJECT_DIR / "assets/emoji/generated", token, client,
+            minecraft_names=board.minecraft_player_names,
         )
     try:
         await TelegramBot(

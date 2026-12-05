@@ -6,6 +6,7 @@ import json
 import logging
 import time
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ from .settings import EmojiSettings
 
 logger = logging.getLogger(__name__)
 PACK_LIMIT = 200
+INITIAL_PACK_LIMIT = 50
 
 
 class EmojiPackError(RuntimeError):
@@ -33,9 +35,11 @@ class TelegramEmojiAPI:
         self.name = name
 
     def call(
-        self, method: str, data: dict[str, Any], image: bytes | None = None
+        self, method: str, data: dict[str, Any], images: dict[str, bytes] | None = None
     ) -> Any:
-        files = {"image": ("emoji.png", image, "image/png")} if image is not None else None
+        files = {
+            key: (f"{key}.png", content, "image/png") for key, content in (images or {}).items()
+        }
         try:
             response = requests.post(
                 f"https://api.telegram.org/bot{self.token}/{method}",
@@ -63,26 +67,38 @@ class TelegramEmojiAPI:
                 return None
             raise
 
-    def upload(
-        self, asset: "PackAsset", *, title: str | None = None, old_file: str | None = None
-    ) -> None:
-        sticker = {
-            "sticker": "attach://image",
+    @staticmethod
+    def _sticker(asset: "PackAsset", attachment: str) -> dict[str, Any]:
+        return {
+            "sticker": f"attach://{attachment}",
             "format": "static",
             "emoji_list": [asset.image.alt],
             "keywords": asset.keywords,
         }
-        data = {"name": self.name, "user_id": self.owner_id}
-        if title is not None:
-            data.update(title=title, sticker_type="custom_emoji", stickers=json.dumps([sticker]))
-            self.call("createNewStickerSet", data, asset.content)
-        else:
-            data["sticker"] = json.dumps(sticker)
-            method = "addStickerToSet"
-            if old_file is not None:
-                data["old_sticker"] = old_file
-                method = "replaceStickerInSet"
-            self.call(method, data, asset.content)
+
+    def create(self, title: str, assets: list["PackAsset"]) -> None:
+        stickers = []
+        images = {}
+        for index, asset in enumerate(assets):
+            attachment = f"emoji_{index}"
+            stickers.append(self._sticker(asset, attachment))
+            images[attachment] = asset.content
+        data = {
+            "name": self.name, "user_id": self.owner_id, "title": title,
+            "sticker_type": "custom_emoji", "stickers": json.dumps(stickers),
+        }
+        self.call("createNewStickerSet", data, images)
+
+    def upload(self, asset: "PackAsset", *, old_file: str | None = None) -> None:
+        data = {
+            "name": self.name, "user_id": self.owner_id,
+            "sticker": json.dumps(self._sticker(asset, "image")),
+        }
+        method = "addStickerToSet"
+        if old_file is not None:
+            data["old_sticker"] = old_file
+            method = "replaceStickerInSet"
+        self.call(method, data, {"image": asset.content})
 
     def label(self, asset: "PackAsset", file_id: str) -> None:
         self.call(
@@ -121,6 +137,7 @@ class PackAsset:
 
 class RemotePack:
     def __init__(self, sticker_set) -> None:
+        self.exists = sticker_set is not None
         self.size = len(sticker_set.documents) if sticker_set else 0
         self.marked: dict[str, tuple[str, int]] = {}
         self.legacy: dict[tuple[str, str], set[int]] = defaultdict(set)
@@ -165,17 +182,23 @@ class RemotePack:
 
 class EmojiPack:
     def __init__(
-        self, settings: EmojiSettings, work_dir: Path, token: str, client: TelegramClient
+        self, settings: EmojiSettings, work_dir: Path, token: str, client: TelegramClient,
+        *, minecraft_names: Callable[[], tuple[str, ...]] = tuple,
     ) -> None:
         self.settings = settings
         self.work_dir = work_dir
         self.images = EmojiImages(settings, work_dir)
+        self.minecraft_names = minecraft_names
         self._token = token
         self._client = client
         self.icons: dict[str, tuple[int, str]] = {}
         self.heads: dict[tuple[str, str], int] = {}
         self.lock = asyncio.Lock()
+        self.sync_requested = asyncio.Event()
+        self.next_sync_at = 0.0
         self.retry_at = 0.0
+        self.synced_names: tuple[str, ...] = ()
+        self.ready = False
 
     async def _remote(self, name: str) -> RemotePack:
         try:
@@ -192,23 +215,39 @@ class EmojiPack:
             raise EmojiPackError("Это имя занято набором другого типа.")
         return RemotePack(result)
 
-    def _prepare(self) -> list[PackAsset]:
-        return [PackAsset.read(image) for image in self.images.prepare()]
+    def _prepare(self, minecraft_names: tuple[str, ...] = ()) -> list[PackAsset]:
+        return [PackAsset.read(image) for image in self.images.prepare(minecraft_names)]
 
     async def _publish(self, name: str, assets: list[PackAsset]) -> tuple[int, int, bool]:
         remote = await self._remote(name)
         legacy_keys = Counter(asset.legacy_key for asset in assets)
+        api = TelegramEmojiAPI(self._token, self.settings.owner_id, name)
+        created = 0
+        if not remote.exists and assets:
+            initial = assets[:INITIAL_PACK_LIMIT]
+            try:
+                await asyncio.to_thread(api.create, self.settings.title, initial)
+            except EmojiPackError as error:
+                if any(code in str(error).lower() for code in ("user not found", "peer_id_invalid")):
+                    raise EmojiPackError(
+                        "Владелец из emoji_pack.owner_id должен отправить /start боту в личке."
+                    ) from error
+                raise
+            created = len(initial)
+            remote = await self._remote(name)
+            if not remote.exists:
+                raise EmojiPackError("Новый набор пока не виден в Telegram. Повторю проверку.", retry_after=2)
+        self._apply_remote(remote, assets, legacy_keys)
         legacy_state = self.work_dir / f"{name.lower()}.json"
         legacy_digests = (
             set(json.loads(legacy_state.read_bytes())) if legacy_state.is_file() else set()
         )
-        api = TelegramEmojiAPI(self._token, self.settings.owner_id, name)
         files = None
         size = remote.size
         added = replaced = 0
         full = False
         relabeled = False
-        for asset in assets:
+        for asset in assets[created:]:
             marker, old_id = remote.find(asset, legacy_keys[asset.legacy_key] == 1)
             if marker == asset.marker:
                 continue
@@ -233,8 +272,7 @@ class EmojiPack:
                 full = True
                 continue
 
-            title = self.settings.title if size == 0 else None
-            await asyncio.to_thread(api.upload, asset, title=title, old_file=old_file)
+            await asyncio.to_thread(api.upload, asset, old_file=old_file)
             if old_file is not None:
                 replaced += 1
             else:
@@ -243,7 +281,10 @@ class EmojiPack:
 
         if added or replaced or relabeled:
             remote = await self._remote(name)
+            self._apply_remote(remote, assets, legacy_keys)
+        return created + added, replaced, full
 
+    def _apply_remote(self, remote: RemotePack, assets: list[PackAsset], legacy_keys: Counter) -> None:
         icons = {}
         heads = {}
         for asset in assets:
@@ -256,34 +297,34 @@ class EmojiPack:
             else:
                 heads[image.game, image.keyword.casefold()] = document_id
         self.icons, self.heads = icons, heads
-        return added, replaced, full
 
-    async def sync(self, username: str) -> str:
+    async def sync(self, username: str, *, automatic: bool = False) -> str | None:
         name = f"{self.settings.prefix}_by_{username}"
         if len(name) > 64 or "__" in name:
             raise EmojiPackError("Недопустимое имя набора. Проверьте emoji_pack.prefix и имя бота.")
-        if self.lock.locked():
+        if not automatic and self.lock.locked():
             return "Набор эмодзи уже обновляется."
         async with self.lock:
-            assets = await asyncio.to_thread(self._prepare)
-            if time.monotonic() < self.retry_at:
-                return "Локальные головы проверены. Telegram временно ограничил обновления набора."
+            now = time.monotonic()
+            if now < self.retry_at:
+                raise EmojiPackError("Telegram временно ограничил обновления набора.")
+            names = self.minecraft_names()
+            if automatic and not self.sync_requested.is_set() and now < self.next_sync_at:
+                if not self.ready:
+                    raise EmojiPackError("Ожидаю повторной синхронизации набора эмодзи.")
+                if names == self.synced_names:
+                    return None
+            self.sync_requested.clear()
+            self.ready = False
             try:
+                assets = await asyncio.to_thread(self._prepare, names)
                 added, replaced, full = await self._publish(name, assets)
             except EmojiPackError as error:
                 self.retry_at = time.monotonic() + error.retry_after
                 raise
+            finally:
+                self.next_sync_at = time.monotonic() + self.settings.refresh_seconds
+            self.synced_names = names
+            self.ready = True
         limit = "\nВ наборе достигнут лимит Telegram." if full else ""
         return f"Набор эмодзи: https://t.me/addemoji/{name}\nДобавлено: {added}, обновлено: {replaced}{limit}"
-
-    async def run_periodically(self, username: str, refresh: asyncio.Event) -> None:
-        while True:
-            next_sync = time.monotonic() + self.settings.refresh_seconds
-            previous = self.icons, self.heads
-            try:
-                await self.sync(username)
-                if (self.icons, self.heads) != previous:
-                    refresh.set()
-            except (EmojiPackError, OSError, ValueError) as error:
-                logger.warning("Не удалось обновить набор эмодзи: %s", error)
-            await asyncio.sleep(max(0, next_sync - time.monotonic()))

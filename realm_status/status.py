@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 from PIL import ImageFont
 
-from .history import Online, PlayerRoster
+from .history import Online, PlayerRecord, PlayerRoster
 
 logger = logging.getLogger(__name__)
 PLAYER_EMOJI = "👤"
@@ -44,6 +44,7 @@ class Game:
     emoji_key: str = ""
     history_key: str = ""
     public_address: PublicAddress | None = None
+    ignored_history_names: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -81,6 +82,19 @@ class StatusMessage:
         return "\n\n".join((self.header, *map(str, sections), self.footer))
 
 
+@dataclass(frozen=True)
+class GameStatus:
+    game: Game
+    result: Online
+    players: list[tuple[PlayerRecord, bool]]
+
+
+@dataclass(frozen=True)
+class StatusSnapshot:
+    now: datetime
+    games: tuple[GameStatus, ...]
+
+
 class StatusBoard:
     def __init__(
         self, games: tuple[Game, ...], roster: PlayerRoster | None = None,
@@ -92,6 +106,14 @@ class StatusBoard:
         self.poll_interval = poll_interval
         self.show_offline_players = show_offline_players
         self.center_server_headers = center_server_headers
+
+    def minecraft_player_names(self) -> tuple[str, ...]:
+        names = {}
+        for game in self.games:
+            if game.emoji_key == "minecraft":
+                players = self.roster.records.get(game.history_key or game.title, {})
+                names.update((key, record.name) for key, record in players.items())
+        return tuple(names.values())
 
     async def _read(self, game: Game) -> Online:
         try:
@@ -105,28 +127,49 @@ class StatusBoard:
         icons: Mapping[str, tuple[int, str]] | None = None,
         heads: Mapping[tuple[str, str], int] | None = None,
     ) -> StatusMessage:
+        return self.format(await self.collect(), icons, heads)
+
+    async def collect(self) -> StatusSnapshot:
         results = await asyncio.gather(*(self._read(game) for game in self.games))
         now = datetime.now(ZoneInfo("Europe/Moscow"))
-        known = [result.count for result in results if result.count is not None]
+        games = []
+        for game, result in zip(self.games, results):
+            players = self.roster.update(
+                game.history_key or game.title,
+                result,
+                now.timestamp(),
+                self.poll_interval,
+                ignored_history_names=game.ignored_history_names,
+            )
+            games.append(GameStatus(game, result, players))
+        self.roster.save()
+        return StatusSnapshot(now, tuple(games))
+
+    def format(
+        self,
+        snapshot: StatusSnapshot,
+        icons: Mapping[str, tuple[int, str]] | None = None,
+        heads: Mapping[tuple[str, str], int] | None = None,
+    ) -> StatusMessage:
+        known = [status.result.count for status in snapshot.games if status.result.count is not None]
         online_count = sum(known)
-        total = str(online_count) if known or not results else "—"
-        if known and len(known) < len(results):
+        total = str(online_count) if known or not snapshot.games else "—"
+        if known and len(known) < len(snapshot.games):
             total += "\n(доступные серверы)"
 
         if online_count > 0:
             online_icon = _icon(icons, "minecraft-heart-full", "❤️")
-        elif len(known) == len(results):
+        elif len(known) == len(snapshot.games):
             online_icon = _icon(icons, "minecraft-heart-empty", "🤍")
         else:
             online_icon = "👥"
         header = f"{online_icon} <b>Онлайн:</b> {total}"
         sections = []
-        if not self.games:
+        if not snapshot.games:
             header += "\n\n— все игры отключены —"
-        timestamp = now.timestamp()
-        for game, result in zip(self.games, results):
-            history_key = game.history_key or game.title
-            records = self.roster.update(history_key, result, timestamp, self.poll_interval)
+        timestamp = snapshot.now.timestamp()
+        for status in snapshot.games:
+            game, result, records = status.game, status.result, status.players
             observed = sum(online for _, online in records)
             total_players = len(records)
             complete = result.count is not None and observed >= result.count
@@ -177,8 +220,7 @@ class StatusBoard:
                 online_blocks.append(StatusBlock("\n".join(wrap(missing, STATUS_LINE_LIMIT))))
             sections.append(StatusSection(heading, (*online_blocks, *inactive_blocks)))
 
-        self.roster.save()
-        updated = now.strftime("%H:%M")
+        updated = snapshot.now.strftime("%H:%M")
         clock = _icon(icons, "minecraft-clock", "🕒")
         footer = f"{clock} <i>Обновлено: {updated} (МСК)</i>"
         return StatusMessage(header, tuple(sections), footer)
